@@ -1,0 +1,160 @@
+#include "cache.h"
+
+// RLR (Reinforcement Learned Replacement) - Open-source ChampSim
+// Based on: Sethumurugan, Yin, Sartori (HPCA 2021)
+// Optimized version: 2-bit age counter, 1-bit hit register, 1-bit type register
+
+#define RLR_MAX_SETS 2048*NUM_CPUS
+#define RLR_MAX_WAYS 16
+
+struct RLRLineInfo {
+    uint8_t age_counter;
+    uint8_t hit_register;
+    uint8_t type_register;
+};
+
+RLRLineInfo rlr_line_info[RLR_MAX_SETS * RLR_MAX_WAYS];
+uint8_t     rlr_set_miss_counter[RLR_MAX_SETS];
+uint64_t    rlr_preuse_accumulator = 0;
+uint32_t    rlr_demand_hit_count   = 0;
+uint32_t    rlr_reuse_distance     = 1;
+
+// Debug stats
+uint64_t rlr_eviction_priority_hist[11] = {};
+uint64_t rlr_rd_value_hist[8] = {};
+uint64_t rlr_rd_update_count = 0;
+uint64_t rlr_age_at_eviction_hist[4] = {};
+uint64_t rlr_total_evictions = 0;
+
+void CACHE::llc_initialize_replacement()
+{
+    cout << "Initialize RLR replacement state" << endl;
+    for (uint32_t i = 0; i < NUM_SET * NUM_WAY; i++) {
+        rlr_line_info[i].age_counter   = 0;
+        rlr_line_info[i].hit_register  = 0;
+        rlr_line_info[i].type_register = 0;
+    }
+    for (uint32_t i = 0; i < NUM_SET; i++) {
+        rlr_set_miss_counter[i] = 0;
+    }
+    rlr_preuse_accumulator = 0;
+    rlr_demand_hit_count   = 0;
+    rlr_reuse_distance     = 1;
+}
+
+uint32_t CACHE::llc_find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set,
+                                const BLOCK *current_set, uint64_t ip,
+                                uint64_t full_addr, uint32_t type)
+{
+    // Check for invalid line first
+    for (uint32_t way = 0; way < NUM_WAY; way++) {
+        if (current_set[way].valid == 0)
+            return way;
+    }
+
+    uint32_t victim_way = 0;
+    int32_t  victim_priority = 9999;
+    uint8_t  victim_age = 255;
+
+    for (uint32_t way = 0; way < NUM_WAY; way++) {
+        uint32_t idx = set * NUM_WAY + way;
+        const RLRLineInfo& li = rlr_line_info[idx];
+
+        uint8_t p_age  = (li.age_counter < rlr_reuse_distance) ? 1 : 0;
+        uint8_t p_type = (li.type_register == 0) ? 1 : 0;
+        uint8_t p_hit  = li.hit_register;
+
+        int32_t priority = 8 * p_age + p_type + p_hit;
+
+        if (priority < victim_priority ||
+            (priority == victim_priority && li.age_counter < victim_age)) {
+            victim_way      = way;
+            victim_priority = priority;
+            victim_age      = li.age_counter;
+        }
+    }
+
+    // Debug stats
+    if (victim_priority >= 0 && victim_priority <= 10)
+        rlr_eviction_priority_hist[victim_priority]++;
+    if (rlr_line_info[set * NUM_WAY + victim_way].age_counter <= 3)
+        rlr_age_at_eviction_hist[rlr_line_info[set * NUM_WAY + victim_way].age_counter]++;
+    rlr_total_evictions++;
+
+    return victim_way;
+}
+
+void CACHE::llc_update_replacement_state(uint32_t cpu, uint32_t set, uint32_t way,
+                                         uint64_t full_addr, uint64_t ip,
+                                         uint64_t victim_addr, uint32_t type,
+                                         uint8_t hit)
+{
+    uint32_t idx = set * NUM_WAY + way;
+    RLRLineInfo& li = rlr_line_info[idx];
+
+    if (hit) {
+        if (type == WRITEBACK)
+            return;
+
+        // RD computation: only demand hits
+        if (type == LOAD || type == RFO) {
+            rlr_preuse_accumulator += li.age_counter;
+            rlr_demand_hit_count++;
+
+            if (rlr_demand_hit_count >= 32) {
+                uint32_t new_rd = (uint32_t)(rlr_preuse_accumulator >> 4);
+                if (new_rd == 0) new_rd = 1;
+                //if (new_rd > 3)  new_rd = 3;
+
+                rlr_rd_update_count++;
+                rlr_rd_value_hist[new_rd]++;
+
+                rlr_reuse_distance     = new_rd;
+                rlr_preuse_accumulator = 0;
+                rlr_demand_hit_count   = 0;
+            }
+        }
+
+        // All non-writeback hits update metadata
+        li.age_counter   = 0;
+        li.hit_register  = 1;
+        li.type_register = (type == PREFETCH) ? 1 : 0;
+
+    } else {
+        // Cache fill
+        li.age_counter   = 0;
+        li.hit_register  = 0;
+        li.type_register = (type == PREFETCH) ? 1 : 0;
+
+        rlr_set_miss_counter[set]++;
+        if (rlr_set_miss_counter[set] >= 8) {
+            rlr_set_miss_counter[set] = 0;
+            for (uint32_t w = 0; w < NUM_WAY; w++) {
+                uint32_t line_idx = set * NUM_WAY + w;
+                if (rlr_line_info[line_idx].age_counter < 3)
+                    rlr_line_info[line_idx].age_counter++;
+            }
+        }
+    }
+}
+
+void CACHE::llc_replacement_final_stats()
+{
+    cout << endl << "=== RLR FINAL STATS ===" << endl;
+    cout << "Final_RD: " << rlr_reuse_distance << endl;
+    cout << "RD_total_updates: " << rlr_rd_update_count << endl;
+    for (int i = 0; i < 8; i++)
+        cout << "RD_value_" << i << ": " << rlr_rd_value_hist[i] << endl;
+
+    cout << endl << "Eviction priority distribution:" << endl;
+    for (int i = 0; i <= 10; i++) {
+        if (rlr_eviction_priority_hist[i] > 0)
+            cout << "  priority_" << i << ": " << rlr_eviction_priority_hist[i] << endl;
+    }
+
+    cout << endl << "Age at eviction:" << endl;
+    for (int i = 0; i < 4; i++)
+        cout << "  age_" << i << ": " << rlr_age_at_eviction_hist[i] << endl;
+    cout << "Total_evictions: " << rlr_total_evictions << endl;
+    cout << "=== END RLR STATS ===" << endl << endl;
+}

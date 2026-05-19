@@ -1,0 +1,322 @@
+#include "cache.h"
+#include <cstring>
+#include <climits>
+
+// RLR+ (Reinforcement Learned Replacement + Perceptron) - Open-source ChampSim
+// Extends RLR by replacing the static P_line = 8*P_age + P_type + P_hit formula
+// with a hashed perceptron that learns per-set feature weights online.
+//
+// Training signal:
+//   On a hit:     the line was useful -> train toward "keep"
+//   On eviction:  if hit_register == 0, the line was dead -> train toward "evict"
+
+#define RLRP_MAX_SETS   2048*NUM_CPUS
+#define RLRP_MAX_WAYS   16
+
+// Perceptron table parameters
+#define RLRP_NUM_FEATURES 3
+#define RLRP_TABLE_SIZE   256
+#define RLRP_WEIGHT_MAX   63
+#define RLRP_WEIGHT_MIN  (-64)
+#define RLRP_THRESHOLD    30   // standard perceptron training threshold
+
+struct RLRPlusLineInfo {
+    uint8_t age_counter;
+    uint8_t hit_register;
+    uint8_t type_register;
+};
+
+// Per-line state
+RLRPlusLineInfo rlrp_line_info[RLRP_MAX_SETS * RLRP_MAX_WAYS];
+uint8_t         rlrp_set_miss_counter[RLRP_MAX_SETS];
+uint64_t        rlrp_preuse_accumulator = 0;
+uint32_t        rlrp_demand_hit_count   = 0;
+uint32_t        rlrp_reuse_distance     = 1;
+
+// Perceptron weight tables: one per feature, indexed by hash of set
+int8_t rlrp_weights[RLRP_NUM_FEATURES][RLRP_TABLE_SIZE];
+
+// Debug stats (same as base RLR, with perceptron additions)
+uint64_t rlrp_eviction_priority_hist_pos[64] = {};  // perceptron output is signed
+uint64_t rlrp_eviction_priority_hist_neg[64] = {};
+uint64_t rlrp_rd_value_hist[8] = {};
+uint64_t rlrp_rd_update_count = 0;
+uint64_t rlrp_age_at_eviction_hist[4] = {};
+uint64_t rlrp_total_evictions = 0;
+uint64_t rlrp_perceptron_trains = 0;
+uint64_t rlrp_perceptron_correct = 0;
+
+// ================================================================
+// Perceptron helpers
+// ================================================================
+
+static inline void rlrp_get_indices(long set, std::size_t* idx0,
+                                    std::size_t* idx1, std::size_t* idx2)
+{
+    // different hash per feature for decorrelation
+    *idx0 = static_cast<std::size_t>(set) % RLRP_TABLE_SIZE;
+    *idx1 = static_cast<std::size_t>(set ^ 0x5A5A) % RLRP_TABLE_SIZE;
+    *idx2 = static_cast<std::size_t>(set ^ 0xA5A5) % RLRP_TABLE_SIZE;
+}
+
+// compute_priority: signed perceptron score.
+// Higher = more likely to be reused = keep.
+// Lower (more negative) = evict candidate.
+static int rlrp_compute_priority(uint8_t f_age, uint8_t f_type,
+                                 uint8_t f_hit, long set)
+{
+    std::size_t idx0, idx1, idx2;
+    rlrp_get_indices(set, &idx0, &idx1, &idx2);
+
+    // convert 0/1 features to -1/+1 for perceptron dot product
+    int x_age  = f_age  ? 1 : -1;
+    int x_type = f_type ? 1 : -1;
+    int x_hit  = f_hit  ? 1 : -1;
+
+    int y = rlrp_weights[0][idx0] * x_age
+          + rlrp_weights[1][idx1] * x_type
+          + rlrp_weights[2][idx2] * x_hit;
+
+    return y;
+}
+
+// train: update weights toward target.
+// should_keep = true  -> reinforce positive prediction (target t = +1)
+// should_keep = false -> reinforce negative prediction (target t = -1)
+static void rlrp_train(uint8_t f_age, uint8_t f_type, uint8_t f_hit,
+                       long set, bool should_keep)
+{
+    int y = rlrp_compute_priority(f_age, f_type, f_hit, set);
+    int t = should_keep ? 1 : -1;
+
+    rlrp_perceptron_trains++;
+
+    bool prediction_correct = (y >= 0 && should_keep) || (y < 0 && !should_keep);
+    if (prediction_correct) rlrp_perceptron_correct++;
+
+    // standard perceptron rule: train on wrong prediction OR on low confidence
+    bool low_confidence = (y >= -RLRP_THRESHOLD && y <= RLRP_THRESHOLD);
+    if (!prediction_correct || low_confidence) {
+        std::size_t idx0, idx1, idx2;
+        rlrp_get_indices(set, &idx0, &idx1, &idx2);
+
+        int x_age  = f_age  ? 1 : -1;
+        int x_type = f_type ? 1 : -1;
+        int x_hit  = f_hit  ? 1 : -1;
+
+        int nw0 = rlrp_weights[0][idx0] + t * x_age;
+        int nw1 = rlrp_weights[1][idx1] + t * x_type;
+        int nw2 = rlrp_weights[2][idx2] + t * x_hit;
+
+        if (nw0 > RLRP_WEIGHT_MAX) nw0 = RLRP_WEIGHT_MAX;
+        if (nw0 < RLRP_WEIGHT_MIN) nw0 = RLRP_WEIGHT_MIN;
+        if (nw1 > RLRP_WEIGHT_MAX) nw1 = RLRP_WEIGHT_MAX;
+        if (nw1 < RLRP_WEIGHT_MIN) nw1 = RLRP_WEIGHT_MIN;
+        if (nw2 > RLRP_WEIGHT_MAX) nw2 = RLRP_WEIGHT_MAX;
+        if (nw2 < RLRP_WEIGHT_MIN) nw2 = RLRP_WEIGHT_MIN;
+
+        rlrp_weights[0][idx0] = static_cast<int8_t>(nw0);
+        rlrp_weights[1][idx1] = static_cast<int8_t>(nw1);
+        rlrp_weights[2][idx2] = static_cast<int8_t>(nw2);
+    }
+}
+
+// ================================================================
+// ChampSim API methods
+// ================================================================
+
+void CACHE::llc_initialize_replacement()
+{
+    cout << "Initialize RLR+ replacement state (perceptron extension)" << endl;
+
+    for (uint32_t i = 0; i < NUM_SET * NUM_WAY; i++) {
+        rlrp_line_info[i].age_counter   = 0;
+        rlrp_line_info[i].hit_register  = 0;
+        rlrp_line_info[i].type_register = 0;
+    }
+    for (uint32_t i = 0; i < NUM_SET; i++) {
+        rlrp_set_miss_counter[i] = 0;
+    }
+    rlrp_preuse_accumulator = 0;
+    rlrp_demand_hit_count   = 0;
+    rlrp_reuse_distance     = 1;
+
+    // zero all perceptron weights - starts with no prior bias
+    std::memset(rlrp_weights, 0, sizeof(rlrp_weights));
+}
+
+uint32_t CACHE::llc_find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set,
+                                const BLOCK *current_set, uint64_t ip,
+                                uint64_t full_addr, uint32_t type)
+{
+    // check for invalid line first
+    for (uint32_t way = 0; way < NUM_WAY; way++) {
+        if (current_set[way].valid == 0)
+            return way;
+    }
+
+    uint32_t victim_way = 0;
+    int32_t  victim_priority = INT_MAX;  // lowest priority evicted
+    uint8_t  victim_age = 255;
+
+    for (uint32_t way = 0; way < NUM_WAY; way++) {
+        uint32_t idx = set * NUM_WAY + way;
+        const RLRPlusLineInfo& li = rlrp_line_info[idx];
+
+        uint8_t f_age  = (li.age_counter < rlrp_reuse_distance) ? 1 : 0;
+        uint8_t f_type = (li.type_register == 0) ? 1 : 0;
+        uint8_t f_hit  = li.hit_register;
+
+        int priority = rlrp_compute_priority(f_age, f_type, f_hit, (long)set);
+
+        if (priority < victim_priority ||
+            (priority == victim_priority && li.age_counter < victim_age)) {
+            victim_way      = way;
+            victim_priority = priority;
+            victim_age      = li.age_counter;
+        }
+    }
+
+    // train perceptron on the victim:
+    // if it was never reused (hit_register == 0), evicting it was correct
+    // if it had been hit, we're evicting a useful line -- don't train negatively
+    uint32_t vidx = set * NUM_WAY + victim_way;
+    const RLRPlusLineInfo& vli = rlrp_line_info[vidx];
+    if (vli.hit_register == 0) {
+        uint8_t vf_age  = (vli.age_counter < rlrp_reuse_distance) ? 1 : 0;
+        uint8_t vf_type = (vli.type_register == 0) ? 1 : 0;
+        uint8_t vf_hit  = vli.hit_register;
+        rlrp_train(vf_age, vf_type, vf_hit, (long)set, false);
+    }
+
+    // debug stats
+    if (victim_priority >= 0 && victim_priority < 64)
+        rlrp_eviction_priority_hist_pos[victim_priority]++;
+    else if (victim_priority < 0 && victim_priority > -64)
+        rlrp_eviction_priority_hist_neg[-victim_priority]++;
+    if (rlrp_line_info[vidx].age_counter <= 3)
+        rlrp_age_at_eviction_hist[rlrp_line_info[vidx].age_counter]++;
+    rlrp_total_evictions++;
+
+    return victim_way;
+}
+
+void CACHE::llc_update_replacement_state(uint32_t cpu, uint32_t set, uint32_t way,
+                                         uint64_t full_addr, uint64_t ip,
+                                         uint64_t victim_addr, uint32_t type,
+                                         uint8_t hit)
+{
+    uint32_t idx = set * NUM_WAY + way;
+    RLRPlusLineInfo& li = rlrp_line_info[idx];
+
+    if (hit) {
+        if (type == WRITEBACK)
+            return;
+
+        // train perceptron: this line got a hit, should have been kept
+        {
+            uint8_t f_age  = (li.age_counter < rlrp_reuse_distance) ? 1 : 0;
+            uint8_t f_type = (li.type_register == 0) ? 1 : 0;
+            uint8_t f_hit  = li.hit_register;
+            rlrp_train(f_age, f_type, f_hit, (long)set, true);
+        }
+
+        // RD computation: only demand hits (same as base RLR, clamp removed)
+        if (type == LOAD || type == RFO) {
+            rlrp_preuse_accumulator += li.age_counter;
+            rlrp_demand_hit_count++;
+
+            if (rlrp_demand_hit_count >= 32) {
+                uint32_t new_rd = (uint32_t)(rlrp_preuse_accumulator >> 4);
+                if (new_rd == 0) new_rd = 1;
+                // NOTE: clamp at 3 removed (bug fix from base RLR); natural max = 6
+
+                rlrp_rd_update_count++;
+                if (new_rd < 8) rlrp_rd_value_hist[new_rd]++;
+
+                rlrp_reuse_distance     = new_rd;
+                rlrp_preuse_accumulator = 0;
+                rlrp_demand_hit_count   = 0;
+            }
+        }
+
+        // update metadata on hit
+        li.age_counter   = 0;
+        li.hit_register  = 1;
+        li.type_register = (type == PREFETCH) ? 1 : 0;
+
+    } else {
+        // Cache fill
+        li.age_counter   = 0;
+        li.hit_register  = 0;
+        li.type_register = (type == PREFETCH) ? 1 : 0;
+
+        rlrp_set_miss_counter[set]++;
+        if (rlrp_set_miss_counter[set] >= 8) {
+            rlrp_set_miss_counter[set] = 0;
+            for (uint32_t w = 0; w < NUM_WAY; w++) {
+                uint32_t line_idx = set * NUM_WAY + w;
+                if (rlrp_line_info[line_idx].age_counter < 3)
+                    rlrp_line_info[line_idx].age_counter++;
+            }
+        }
+    }
+}
+
+void CACHE::llc_replacement_final_stats()
+{
+    cout << endl << "=== RLR+ FINAL STATS ===" << endl;
+    cout << "Final_RD: " << rlrp_reuse_distance << endl;
+    cout << "RD_total_updates: " << rlrp_rd_update_count << endl;
+    for (int i = 0; i < 8; i++)
+        cout << "RD_value_" << i << ": " << rlrp_rd_value_hist[i] << endl;
+
+    cout << endl << "Perceptron training: " << rlrp_perceptron_trains << endl;
+    cout << "Perceptron correct predictions: " << rlrp_perceptron_correct;
+    if (rlrp_perceptron_trains > 0) {
+        double acc = 100.0 * (double)rlrp_perceptron_correct / (double)rlrp_perceptron_trains;
+        cout << " (" << acc << "%)";
+    }
+    cout << endl;
+
+    // converged weight averages - THIS IS THE KEY OUTPUT
+    // for extracting static weights in a future RLR-static-custom policy
+    const char* feature_names[RLRP_NUM_FEATURES] = {"age_vs_rd", "type", "hit"};
+    double avg[RLRP_NUM_FEATURES] = {0.0, 0.0, 0.0};
+
+    cout << endl << "=== Converged Perceptron Weights ===" << endl;
+    for (int f = 0; f < RLRP_NUM_FEATURES; f++) {
+        double sum = 0.0;
+        int nz = 0;
+        int8_t wmin = 127, wmax = -128;
+        for (int i = 0; i < RLRP_TABLE_SIZE; i++) {
+            sum += rlrp_weights[f][i];
+            if (rlrp_weights[f][i] != 0) nz++;
+            if (rlrp_weights[f][i] < wmin) wmin = rlrp_weights[f][i];
+            if (rlrp_weights[f][i] > wmax) wmax = rlrp_weights[f][i];
+        }
+        avg[f] = sum / RLRP_TABLE_SIZE;
+        cout << "  " << feature_names[f] << ": avg=" << avg[f]
+             << "  min=" << (int)wmin << "  max=" << (int)wmax
+             << "  nonzero=" << nz << "/" << RLRP_TABLE_SIZE << endl;
+    }
+
+    // ratios normalized to smallest nonzero weight - comparable to RLR's 8/1/1
+    double min_abs = 999.0;
+    for (int f = 0; f < RLRP_NUM_FEATURES; f++) {
+        double a = (avg[f] < 0) ? -avg[f] : avg[f];
+        if (a > 0.001 && a < min_abs) min_abs = a;
+    }
+    if (min_abs < 999.0) {
+        cout << endl << "Weight ratios (normalized to smallest nonzero):" << endl;
+        for (int f = 0; f < RLRP_NUM_FEATURES; f++)
+            cout << "  " << feature_names[f] << ": "
+                 << (avg[f] / min_abs) << endl;
+    }
+
+    cout << endl << "Age at eviction:" << endl;
+    for (int i = 0; i < 4; i++)
+        cout << "  age_" << i << ": " << rlrp_age_at_eviction_hist[i] << endl;
+    cout << "Total_evictions: " << rlrp_total_evictions << endl;
+    cout << "=== END RLR+ STATS ===" << endl << endl;
+}
